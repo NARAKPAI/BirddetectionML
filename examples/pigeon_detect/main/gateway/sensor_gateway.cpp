@@ -5,7 +5,9 @@
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_now.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -44,11 +46,39 @@ constexpr uint8_t REG_RESULT_RANGE_STATUS = 0x14;
 constexpr uint8_t REG_IDENTIFICATION_MODEL_ID = 0xC0;
 
 constexpr uint32_t PUBLISH_INTERVAL_MS = 2000;
+constexpr int64_t NODE_OFFLINE_TIMEOUT_US = 10LL * 1000LL * 1000LL;
+constexpr float MIN_LDR_PERCENT = 30.0f;
+constexpr float MIN_AI_CONFIDENCE = 70.0f;
 constexpr float SAFE_DISTANCE_CM = 30.0f;
+constexpr float MAX_TEMP_C = 45.0f;
+
+// Packed struct matching Node 1 (ESP32 Arduino) ESP-NOW payload
+struct __attribute__((packed)) Node1Packet {
+  int32_t pir;
+  float ldr_percent;
+  float temp;
+  float hum;
+};
+
+struct AiState {
+  bool bird_detected;
+  float confidence;
+};
+
+struct PipelineResult {
+  bool should_work;
+  const char *reason;
+};
 
 constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
 EventGroupHandle_t s_wifi_events = nullptr;
 uint8_t s_stop_variable = 0;
+
+portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
+Node1Packet s_node1_data = {};
+bool s_node1_has_data = false;
+int64_t s_node1_last_rx_us = 0;
+AiState s_ai_state = {false, 0.0f};
 
 esp_err_t i2c_write_reg(uint8_t reg, uint8_t val) {
   uint8_t buf[2] = {reg, val};
@@ -155,6 +185,24 @@ void wifi_event_handler(void *arg, esp_event_base_t event_base,
   }
 }
 
+void on_esp_now_recv(const esp_now_recv_info_t *recv_info, const uint8_t *data,
+                     int len) {
+  (void)recv_info;
+  if (len != sizeof(Node1Packet) || data == nullptr) {
+    return;
+  }
+
+  Node1Packet pkt = {};
+  std::memcpy(&pkt, data, sizeof(Node1Packet));
+  int64_t now_us = esp_timer_get_time();
+
+  portENTER_CRITICAL(&s_state_mux);
+  s_node1_data = pkt;
+  s_node1_has_data = true;
+  s_node1_last_rx_us = now_us;
+  portEXIT_CRITICAL(&s_state_mux);
+}
+
 bool init_wifi() {
   if (!HAS_SECRETS || std::strcmp(WIFI_SSID, "YOUR_WIFI_SSID") == 0) {
     ESP_LOGW(TAG, "secrets.h not configured; skipping Wi-Fi/Firebase");
@@ -195,7 +243,61 @@ bool init_wifi() {
   esp_wifi_set_mode(WIFI_MODE_STA);
   esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
   esp_wifi_start();
+
+  if (esp_now_init() != ESP_OK) {
+    ESP_LOGE(TAG, "esp_now_init failed");
+  } else if (esp_now_register_recv_cb(on_esp_now_recv) != ESP_OK) {
+    ESP_LOGE(TAG, "esp_now_register_recv_cb failed");
+  } else {
+    uint8_t mac[6] = {};
+    if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
+      std::printf("NODE2_MAC:%02X:%02X:%02X:%02X:%02X:%02X\n", mac[0], mac[1],
+                  mac[2], mac[3], mac[4], mac[5]);
+      std::fflush(stdout);
+    }
+  }
   return true;
+}
+
+PipelineResult evaluate_fail_fast_pipeline(int64_t now_us, float distance_cm) {
+  Node1Packet node1 = {};
+  bool has_data = false;
+  int64_t last_rx_us = 0;
+  AiState ai = {};
+
+  portENTER_CRITICAL(&s_state_mux);
+  node1 = s_node1_data;
+  has_data = s_node1_has_data;
+  last_rx_us = s_node1_last_rx_us;
+  ai = s_ai_state;
+  portEXIT_CRITICAL(&s_state_mux);
+
+  // 1. Connection status (Node_01 updated within 10s)
+  if (!has_data || (now_us - last_rx_us) > NODE_OFFLINE_TIMEOUT_US) {
+    return {false, "NODE_OFFLINE"};
+  }
+  // 2. Day/Night check (ldr_percent >= 30.0%)
+  if (node1.ldr_percent < MIN_LDR_PERCENT) {
+    return {false, "NIGHT_TIME"};
+  }
+  // 3. Motion detection (pir == 1)
+  if (node1.pir != 1) {
+    return {false, "NO_MOTION"};
+  }
+  // 4. AI confirmation (bird_detected == true && confidence >= 70%)
+  if (!ai.bird_detected || ai.confidence < MIN_AI_CONFIDENCE) {
+    return {false, "NO_BIRD"};
+  }
+  // 5. Safe distance (distance_cm >= 30.0 cm or -1 out of range)
+  if (distance_cm >= 0.0f && distance_cm < SAFE_DISTANCE_CM) {
+    return {false, "UNSAFE_DISTANCE"};
+  }
+  // 6. Operating temperature (temp < 45.0 C)
+  if (node1.temp >= MAX_TEMP_C) {
+    return {false, "OVERHEAT"};
+  }
+
+  return {true, "READY_TO_ACTIVATE"};
 }
 
 void push_to_firebase(float distance_cm, bool is_safe, int uptime_sec) {
@@ -206,10 +308,10 @@ void push_to_firebase(float distance_cm, bool is_safe, int uptime_sec) {
 
   char url[256];
   if (std::strlen(FIREBASE_AUTH) > 0) {
-    std::snprintf(url, sizeof(url), "%s/live_status/Node2.json?auth=%s",
+    std::snprintf(url, sizeof(url), "%s/live_status/Node_02.json?auth=%s",
                   FIREBASE_DATABASE_URL, FIREBASE_AUTH);
   } else {
-    std::snprintf(url, sizeof(url), "%s/live_status/Node2.json",
+    std::snprintf(url, sizeof(url), "%s/live_status/Node_02.json",
                   FIREBASE_DATABASE_URL);
   }
 
@@ -258,13 +360,20 @@ void sensor_gateway_task(void *arg) {
     }
 
     int64_t now_us = esp_timer_get_time();
-    if (wifi_ok &&
-        (now_us - last_publish_us) >= (PUBLISH_INTERVAL_MS * 1000LL)) {
+    if ((now_us - last_publish_us) >= (PUBLISH_INTERVAL_MS * 1000LL)) {
       last_publish_us = now_us;
-      bool is_safe =
-          (last_distance_cm < 0.0f || last_distance_cm >= SAFE_DISTANCE_CM);
-      int uptime_sec = static_cast<int>(now_us / 1000000LL);
-      push_to_firebase(last_distance_cm, is_safe, uptime_sec);
+
+      PipelineResult eval = evaluate_fail_fast_pipeline(now_us, last_distance_cm);
+      std::printf("STATUS:{\"should_work\":%s,\"reason\":\"%s\"}\n",
+                  eval.should_work ? "true" : "false", eval.reason);
+      std::fflush(stdout);
+
+      if (wifi_ok) {
+        bool is_safe =
+            (last_distance_cm < 0.0f || last_distance_cm >= SAFE_DISTANCE_CM);
+        int uptime_sec = static_cast<int>(now_us / 1000000LL);
+        push_to_firebase(last_distance_cm, is_safe, uptime_sec);
+      }
     }
 
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -276,4 +385,11 @@ void sensor_gateway_task(void *arg) {
 void start_sensor_gateway(void) {
   xTaskCreatePinnedToCore(sensor_gateway_task, "sensor_gateway", 8 * 1024,
                           nullptr, 3, nullptr, 0);
+}
+
+void update_ai_detection(bool bird_detected, float confidence) {
+  portENTER_CRITICAL(&s_state_mux);
+  s_ai_state.bird_detected = bird_detected;
+  s_ai_state.confidence = confidence;
+  portEXIT_CRITICAL(&s_state_mux);
 }

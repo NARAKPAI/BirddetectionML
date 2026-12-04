@@ -94,12 +94,18 @@ static void detect_task(void *arg) {
         if (received == FRAME_BYTES) {
           auto &results = detect->run(img);
           if (results.empty()) {
+            update_ai_detection(false, 0.0f);
             printf("RES:NONE\n");
           } else {
+            float max_score = 0.0f;
             for (const auto &res : results) {
+              if (res.score > max_score) {
+                max_score = res.score;
+              }
               printf("RES:PIGEON,%.2f,%d,%d,%d,%d\n", res.score, res.box[0],
                      res.box[1], res.box[2], res.box[3]);
             }
+            update_ai_detection(true, max_score * 100.0f);
           }
           fflush(stdout);
         }
