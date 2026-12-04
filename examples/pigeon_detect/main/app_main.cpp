@@ -1,10 +1,11 @@
-﻿#include "dl_image_define.hpp"
+#include "dl_image_define.hpp"
 #include "driver/uart.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "espdet_detect.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sensor_gateway.hpp"
 #include <cstdio>
 #include <cstring>
 
@@ -108,7 +109,10 @@ static void detect_task(void *arg) {
 }
 
 extern "C" void app_main(void) {
-  // Run everything in a task with a big stack (esp-dl inference needs a lot)
+  // Core 0: VL53L0X + Wi-Fi + Firebase sensor gateway
+  start_sensor_gateway();
+
+  // Core 1: Run ML inference in a task with a big stack (esp-dl needs a lot)
   xTaskCreatePinnedToCore(detect_task, "detect_task", 32 * 1024, NULL, 5, NULL,
                           1);
 }

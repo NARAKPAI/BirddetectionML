@@ -1,1 +1,5 @@
 venv
+examples/pigeon_detect/main/secrets.h
+examples/pigeon_detect/build/
+examples/pigeon_detect/managed_components/
+**/secrets.h

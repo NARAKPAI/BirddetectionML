@@ -1,5 +1,5 @@
-﻿set(src_dirs        ./)
-set(include_dirs    ./)
-set(requires        pigeon_detect driver esp_timer)
+set(src_dirs        ./ ./gateway)
+set(include_dirs    ./ ./gateway)
+set(requires        pigeon_detect driver esp_timer esp_wifi esp_netif esp_event nvs_flash esp_http_client mbedtls)
 
 idf_component_register(SRC_DIRS ${src_dirs} INCLUDE_DIRS ${include_dirs} REQUIRES ${requires})

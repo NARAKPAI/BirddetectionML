@@ -9,7 +9,7 @@ import sys
 
 def detect_default_port():
     if os.name == "nt":
-        return "COM8"
+        return "COM5"
     ports = sorted(
         glob.glob("/dev/cu.usbmodem*")
         + glob.glob("/dev/cu.usbserial*")

@@ -21,7 +21,7 @@ IMG_SIZE = 224
 
 def detect_serial_port() -> Optional[str]:
     if os.name == "nt":
-        return "YOUR_COM_PORT"
+        return "COM5" #fill the com port
     ports = sorted(
         glob.glob("/dev/cu.usbmodem*")
         + glob.glob("/dev/cu.usbserial*")

@@ -2,7 +2,9 @@
 
 ระบบตรวจจับนกพิราบและขับไล่นกอัตโนมัติ โดยแบ่งการทำงานแบบ Edge Offloading:
 - **PC Host (กล้อง & เซิร์ฟเวอร์):** ดึงภาพจาก Webcam, ย่อขนาดภาพเป็น 224x224 (RGB565) และส่งผ่าน Serial UART ไปยังบอร์ด ESP32-S3 พร้อมแสดงผลผ่าน Web Dashboard หรือหน้าต่าง GUI
-- **ESP32-S3 (Edge AI):** ประมวลผลโมเดล Deep Learning (ESP-DL / Pico Object Detection) บนชิป ESP32 แล้วส่งพิกัด Bounding Box และคะแนนความมั่นใจกลับมาที่ PC
+- **ESP32-S3 (Dual-Core Edge AI + Sensor Gateway):**
+  - **Core 1:** ประมวลผลโมเดล Deep Learning (`ESPDetDetect`) แล้วส่งพิกัด Bounding Box และคะแนนความมั่นใจกลับมาที่ PC
+  - **Core 0:** อ่านค่าระยะทางจากเซ็นเซอร์ **VL53L0X** (`SDA=20`, `SCL=21`) และส่งสถานะขึ้น **Firebase Realtime Database** (`/live_status/Node2`) ผ่าน Wi-Fi ทุกๆ 2 วินาที
 
 ---
 
@@ -60,17 +62,28 @@ pip install -r requirements.txt
 
 ---
 
-## 3. การเตรียมบอร์ด ESP32 และกล้อง
+## 3. การเตรียมบอร์ด ESP32-S3, Sensor และแฟลชเฟิร์มแวร์
 
-1. เสียบสาย USB ระหว่างคอมพิวเตอร์กับ ESP32-S3
-2. ตรวจสอบพอร์ต Serial (COM Port / Device Port):
+1. **ตั้งค่า Wi-Fi และ Firebase (สำหรับ Core 0 Sensor Gateway):**
+   - คัดลอกไฟล์ [examples/pigeon_detect/main/secrets.h.example](file:///C:/Build/cedt/embeded_project/BirddetectionML/examples/pigeon_detect/main/secrets.h.example) เป็น `examples/pigeon_detect/main/secrets.h`
+   - กรอก `WIFI_SSID`, `WIFI_PASSWORD` และ `FIREBASE_DATABASE_URL` ให้เรียบร้อย *(หากยังไม่ตั้งค่า Core 0 จะข้ามส่วน Wi-Fi/Firebase และรันเฉพาะ AI บน Core 1)*
+2. **ต่อเซ็นเซอร์ VL53L0X (ถ้าใช้งาน):**
+   - `SDA` -> `GPIO 20`, `SCL` -> `GPIO 21`
+3. **Build และ Flash เฟิร์มแวร์ลง ESP32-S3 (ผ่าน ESP-IDF Terminal):**
+   ```powershell
+   cd examples/pigeon_detect
+   idf.py set-target esp32s3
+   idf.py -p COM5 build flash
+   ```
+   > **สำคัญ:** หลังแฟลชเสร็จให้ปิด ESP-IDF Monitor (ถ้าเปิดไว้) แล้วกดปุ่ม **RST / EN** บนบอร์ด 1 ครั้ง ก่อนรัน PC Host
+4. เสียบสาย USB ที่ช่อง **UART/COM** ของ ESP32-S3 และตรวจสอบพอร์ต Serial (COM Port / Device Port):
    - **Windows (PowerShell):** รันคำสั่งนี้เพื่อดูชื่อพอร์ตทันที:
      ```powershell
      [System.IO.Ports.SerialPort]::GetPortNames()
      ```
      หรือกด `Win + X` -> เลือก **Device Manager** -> ดูที่หัวข้อ **Ports (COM & LPT)** (เช่น `COM5`, `COM8`)
    - **macOS / Linux:** ใช้คำสั่ง `ls /dev/cu.usb*` หรือ `ls /dev/ttyUSB*`
-3. ค่า Baud Rate เริ่มต้นของโปรเจกต์นี้คือ **`2000000` (2 Mbps)**
+5. ค่า Baud Rate เริ่มต้นของโปรเจกต์นี้คือ **`2000000` (2 Mbps)**
 
 ---
 
