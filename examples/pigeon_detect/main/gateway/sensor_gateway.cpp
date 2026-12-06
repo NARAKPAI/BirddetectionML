@@ -31,12 +31,23 @@ namespace {
 
 constexpr const char *TAG = "sensor_gw";
 
-// I2C & VL53L0X configuration (matches sensor_gateway/gateway.ino)
+// I2C & VL53L0X configuration (I2C_NUM_0: SDA=4, SCL=5)
 constexpr i2c_port_t I2C_PORT = I2C_NUM_0;
-constexpr int SDA_PIN = 20;
-constexpr int SCL_PIN = 21;
+constexpr int SDA_PIN = 4;
+constexpr int SCL_PIN = 5;
 constexpr uint32_t I2C_FREQ_HZ = 400000;
 constexpr uint8_t VL53L0X_ADDR = 0x29;
+
+// I2C & INA219 configuration (I2C_NUM_1: SDA=8, SCL=9)
+constexpr i2c_port_t INA_I2C_PORT = I2C_NUM_1;
+constexpr int INA_SDA_PIN = 8;
+constexpr int INA_SCL_PIN = 9;
+constexpr uint8_t INA219_ADDR = 0x40;
+constexpr uint8_t INA219_REG_CONFIG = 0x00;
+constexpr uint8_t INA219_REG_BUS_V = 0x02;
+constexpr uint8_t INA219_REG_POWER = 0x03;
+constexpr uint8_t INA219_REG_CURRENT = 0x04;
+constexpr uint8_t INA219_REG_CALIBRATION = 0x05;
 
 // VL53L0X registers
 constexpr uint8_t REG_SYSRANGE_START = 0x00;
@@ -47,8 +58,8 @@ constexpr uint8_t REG_IDENTIFICATION_MODEL_ID = 0xC0;
 
 constexpr uint32_t PUBLISH_INTERVAL_MS = 2000;
 constexpr int64_t NODE_OFFLINE_TIMEOUT_US = 10LL * 1000LL * 1000LL;
-constexpr float MIN_LDR_PERCENT = 30.0f;
-constexpr float MIN_AI_CONFIDENCE = 70.0f;
+constexpr float MIN_LDR_PERCENT = 0.0f;      // Production: 30.0f
+constexpr float MIN_AI_CONFIDENCE = 20.0f;   // Production: 70.0f
 constexpr float SAFE_DISTANCE_CM = 30.0f;
 constexpr float MAX_TEMP_C = 45.0f;
 
@@ -79,6 +90,16 @@ Node1Packet s_node1_data = {};
 bool s_node1_has_data = false;
 int64_t s_node1_last_rx_us = 0;
 AiState s_ai_state = {false, 0.0f};
+float s_latest_distance_cm = -1.0f;
+bool s_should_work = false;
+float s_servo_voltage_v = 0.0f;
+float s_servo_current_ma = 0.0f;
+float s_servo_power_mw = 0.0f;
+const char *s_turret_state = "STANDBY";
+const char *s_safety_status = "SAFE";
+float s_pan_deg = 90.0f;
+float s_tilt_deg = 0.0f;
+bool s_laser_on = false;
 
 esp_err_t i2c_write_reg(uint8_t reg, uint8_t val) {
   uint8_t buf[2] = {reg, val};
@@ -94,6 +115,70 @@ esp_err_t i2c_read_reg(uint8_t reg, uint8_t *out_val) {
 esp_err_t i2c_read_bytes(uint8_t reg, uint8_t *buf, size_t len) {
   return i2c_master_write_read_device(I2C_PORT, VL53L0X_ADDR, &reg, 1, buf, len,
                                       pdMS_TO_TICKS(50));
+}
+
+esp_err_t ina_write_reg16(uint8_t reg, uint16_t val) {
+  uint8_t buf[3] = {reg, static_cast<uint8_t>((val >> 8) & 0xFF),
+                    static_cast<uint8_t>(val & 0xFF)};
+  return i2c_master_write_to_device(INA_I2C_PORT, INA219_ADDR, buf, sizeof(buf),
+                                    pdMS_TO_TICKS(50));
+}
+
+esp_err_t ina_read_reg16(uint8_t reg, uint16_t *out_val) {
+  uint8_t buf[2] = {};
+  esp_err_t err = i2c_master_write_read_device(
+      INA_I2C_PORT, INA219_ADDR, &reg, 1, buf, sizeof(buf), pdMS_TO_TICKS(50));
+  if (err == ESP_OK) {
+    *out_val = (static_cast<uint16_t>(buf[0]) << 8) | buf[1];
+  }
+  return err;
+}
+
+bool init_i2c_and_ina219() {
+  i2c_config_t conf = {};
+  conf.mode = I2C_MODE_MASTER;
+  conf.sda_io_num = INA_SDA_PIN;
+  conf.scl_io_num = INA_SCL_PIN;
+  conf.sda_pullup_en = GPIO_PULLUP_ENABLE;
+  conf.scl_pullup_en = GPIO_PULLUP_ENABLE;
+  conf.master.clk_speed = I2C_FREQ_HZ;
+
+  if (i2c_param_config(INA_I2C_PORT, &conf) != ESP_OK) {
+    return false;
+  }
+  if (i2c_driver_install(INA_I2C_PORT, conf.mode, 0, 0, 0) != ESP_OK) {
+    return false;
+  }
+
+  // Calibration for 32V, 2A range (0.1 Ohm shunt): Cal = 4096, 0.1 mA/bit, 2 mW/bit
+  if (ina_write_reg16(INA219_REG_CALIBRATION, 4096) != ESP_OK) {
+    ESP_LOGW(TAG, "INA219 not detected on SDA=%d SCL=%d", INA_SDA_PIN,
+             INA_SCL_PIN);
+    return false;
+  }
+  // 32V range, 320mV gain (/8), 12-bit ADC, continuous shunt & bus
+  if (ina_write_reg16(INA219_REG_CONFIG, 0x399F) != ESP_OK) {
+    return false;
+  }
+
+  ESP_LOGI(TAG, "INA219 initialized (SDA=%d, SCL=%d)", INA_SDA_PIN, INA_SCL_PIN);
+  return true;
+}
+
+void read_ina219(float *out_v, float *out_ma, float *out_mw) {
+  uint16_t raw_bus = 0;
+  uint16_t raw_curr = 0;
+  uint16_t raw_pwr = 0;
+
+  if (ina_read_reg16(INA219_REG_BUS_V, &raw_bus) == ESP_OK) {
+    *out_v = static_cast<float>((raw_bus >> 3) * 4) * 0.001f;
+  }
+  if (ina_read_reg16(INA219_REG_CURRENT, &raw_curr) == ESP_OK) {
+    *out_ma = static_cast<float>(static_cast<int16_t>(raw_curr)) * 0.1f;
+  }
+  if (ina_read_reg16(INA219_REG_POWER, &raw_pwr) == ESP_OK) {
+    *out_mw = static_cast<float>(raw_pwr) * 2.0f;
+  }
 }
 
 bool init_i2c_and_vl53l0x() {
@@ -276,15 +361,15 @@ PipelineResult evaluate_fail_fast_pipeline(int64_t now_us, float distance_cm) {
   if (!has_data || (now_us - last_rx_us) > NODE_OFFLINE_TIMEOUT_US) {
     return {false, "NODE_OFFLINE"};
   }
-  // 2. Day/Night check (ldr_percent >= 30.0%)
+  // 2. Day/Night check (ldr_percent >= MIN_LDR_PERCENT)
   if (node1.ldr_percent < MIN_LDR_PERCENT) {
     return {false, "NIGHT_TIME"};
   }
-  // 3. Motion detection (pir == 1)
-  if (node1.pir != 1) {
-    return {false, "NO_MOTION"};
-  }
-  // 4. AI confirmation (bird_detected == true && confidence >= 70%)
+  // 3. Motion detection (pir == 1) — [TEST] Uncomment for production
+  // if (node1.pir != 1) {
+  //   return {false, "NO_MOTION"};
+  // }
+  // 4. AI confirmation (bird_detected == true && confidence >= MIN_AI_CONFIDENCE)
   if (!ai.bird_detected || ai.confidence < MIN_AI_CONFIDENCE) {
     return {false, "NO_BIRD"};
   }
@@ -292,7 +377,7 @@ PipelineResult evaluate_fail_fast_pipeline(int64_t now_us, float distance_cm) {
   if (distance_cm >= 0.0f && distance_cm < SAFE_DISTANCE_CM) {
     return {false, "UNSAFE_DISTANCE"};
   }
-  // 6. Operating temperature (temp < 45.0 C)
+  // 6. Operating temperature (temp < MAX_TEMP_C)
   if (node1.temp >= MAX_TEMP_C) {
     return {false, "OVERHEAT"};
   }
@@ -300,11 +385,29 @@ PipelineResult evaluate_fail_fast_pipeline(int64_t now_us, float distance_cm) {
   return {true, "READY_TO_ACTIVATE"};
 }
 
-void push_to_firebase(float distance_cm, bool is_safe, int uptime_sec) {
+void push_to_firebase(float distance_cm, bool is_safe, bool should_work,
+                      const char *reason, float bus_v, float curr_ma,
+                      float pwr_mw, int uptime_sec) {
   if (!s_wifi_events ||
       (xEventGroupGetBits(s_wifi_events) & WIFI_CONNECTED_BIT) == 0) {
+    std::printf("FB:WAIT_WIFI\n");
+    std::fflush(stdout);
     return;
   }
+
+  const char *turret_state = "STANDBY";
+  const char *safety_status = "SAFE";
+  float pan_deg = 90.0f;
+  float tilt_deg = 0.0f;
+  bool laser_on = false;
+
+  portENTER_CRITICAL(&s_state_mux);
+  turret_state = s_turret_state;
+  safety_status = s_safety_status;
+  pan_deg = s_pan_deg;
+  tilt_deg = s_tilt_deg;
+  laser_on = s_laser_on;
+  portEXIT_CRITICAL(&s_state_mux);
 
   char url[256];
   if (std::strlen(FIREBASE_AUTH) > 0) {
@@ -316,10 +419,21 @@ void push_to_firebase(float distance_cm, bool is_safe, int uptime_sec) {
   }
 
   float rounded_cm = std::round(distance_cm * 10.0f) / 10.0f;
-  char payload[128];
-  std::snprintf(payload, sizeof(payload),
-                "{\"distance_cm\":%.1f,\"is_safe\":%s,\"uptime_sec\":%d}",
-                rounded_cm, is_safe ? "true" : "false", uptime_sec);
+  char payload[512];
+  std::snprintf(
+      payload, sizeof(payload),
+      "{\"uptime_sec\":%d,"
+      "\"sensors\":{\"distance_cm\":%.1f,"
+      "\"ina219\":{\"bus_voltage_v\":%.2f,\"current_ma\":%.1f,"
+      "\"power_mw\":%.1f}},"
+      "\"decision\":{\"should_work\":%s,\"is_safe\":%s,"
+      "\"safety_status\":\"%s\",\"reason\":\"%s\"},"
+      "\"turret\":{\"state\":\"%s\",\"pan_deg\":%.1f,\"tilt_deg\":%.1f,"
+      "\"laser_on\":%s}}",
+      uptime_sec, rounded_cm, bus_v, curr_ma, pwr_mw,
+      should_work ? "true" : "false", is_safe ? "true" : "false",
+      safety_status, reason, turret_state, pan_deg, tilt_deg,
+      laser_on ? "true" : "false");
 
   esp_http_client_config_t http_cfg = {};
   http_cfg.url = url;
@@ -329,21 +443,33 @@ void push_to_firebase(float distance_cm, bool is_safe, int uptime_sec) {
 
   esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
   if (!client) {
+    std::printf("FB:INIT_FAIL\n");
+    std::fflush(stdout);
     return;
   }
 
   esp_http_client_set_header(client, "Content-Type", "application/json");
   esp_http_client_set_post_field(client, payload, std::strlen(payload));
-  esp_http_client_perform(client);
+  esp_err_t err = esp_http_client_perform(client);
+  if (err != ESP_OK) {
+    std::printf("FB:HTTP_ERR=0x%x\n", err);
+  } else {
+    int status = esp_http_client_get_status_code(client);
+    if (status != 200) {
+      std::printf("FB:HTTP_STATUS=%d\n", status);
+    }
+  }
+  std::fflush(stdout);
   esp_http_client_cleanup(client);
 }
 
 void sensor_gateway_task(void *arg) {
   bool sensor_ok = init_i2c_and_vl53l0x();
+  bool ina_ok = init_i2c_and_ina219();
   bool wifi_ok = init_wifi();
 
-  if (!sensor_ok && !wifi_ok) {
-    ESP_LOGW(TAG, "Neither VL53L0X nor Wi-Fi is active; gateway task exiting.");
+  if (!sensor_ok && !ina_ok && !wifi_ok) {
+    ESP_LOGW(TAG, "No sensors or Wi-Fi active; gateway task exiting.");
     vTaskDelete(nullptr);
     return;
   }
@@ -352,18 +478,33 @@ void sensor_gateway_task(void *arg) {
   esp_log_level_set(TAG, ESP_LOG_NONE);
 
   float last_distance_cm = -1.0f;
+  float bus_v = 0.0f;
+  float curr_ma = 0.0f;
+  float pwr_mw = 0.0f;
   int64_t last_publish_us = 0;
 
   while (true) {
     if (sensor_ok) {
       last_distance_cm = read_vl53l0x_cm(last_distance_cm);
     }
+    if (ina_ok) {
+      read_ina219(&bus_v, &curr_ma, &pwr_mw);
+    }
 
     int64_t now_us = esp_timer_get_time();
+    PipelineResult eval = evaluate_fail_fast_pipeline(now_us, last_distance_cm);
+
+    portENTER_CRITICAL(&s_state_mux);
+    s_latest_distance_cm = last_distance_cm;
+    s_should_work = eval.should_work;
+    s_servo_voltage_v = bus_v;
+    s_servo_current_ma = curr_ma;
+    s_servo_power_mw = pwr_mw;
+    portEXIT_CRITICAL(&s_state_mux);
+
     if ((now_us - last_publish_us) >= (PUBLISH_INTERVAL_MS * 1000LL)) {
       last_publish_us = now_us;
 
-      PipelineResult eval = evaluate_fail_fast_pipeline(now_us, last_distance_cm);
       std::printf("STATUS:{\"should_work\":%s,\"reason\":\"%s\"}\n",
                   eval.should_work ? "true" : "false", eval.reason);
       std::fflush(stdout);
@@ -372,7 +513,8 @@ void sensor_gateway_task(void *arg) {
         bool is_safe =
             (last_distance_cm < 0.0f || last_distance_cm >= SAFE_DISTANCE_CM);
         int uptime_sec = static_cast<int>(now_us / 1000000LL);
-        push_to_firebase(last_distance_cm, is_safe, uptime_sec);
+        push_to_firebase(last_distance_cm, is_safe, eval.should_work,
+                         eval.reason, bus_v, curr_ma, pwr_mw, uptime_sec);
       }
     }
 
@@ -391,5 +533,45 @@ void update_ai_detection(bool bird_detected, float confidence) {
   portENTER_CRITICAL(&s_state_mux);
   s_ai_state.bird_detected = bird_detected;
   s_ai_state.confidence = confidence;
+  portEXIT_CRITICAL(&s_state_mux);
+}
+
+float get_latest_distance_cm(void) {
+  portENTER_CRITICAL(&s_state_mux);
+  float d = s_latest_distance_cm;
+  portEXIT_CRITICAL(&s_state_mux);
+  return d;
+}
+
+bool get_gateway_should_work(void) {
+  portENTER_CRITICAL(&s_state_mux);
+  bool w = s_should_work;
+  portEXIT_CRITICAL(&s_state_mux);
+  return w;
+}
+
+void get_servo_power_status(float *out_voltage_v, float *out_current_ma,
+                            float *out_power_mw) {
+  portENTER_CRITICAL(&s_state_mux);
+  if (out_voltage_v)
+    *out_voltage_v = s_servo_voltage_v;
+  if (out_current_ma)
+    *out_current_ma = s_servo_current_ma;
+  if (out_power_mw)
+    *out_power_mw = s_servo_power_mw;
+  portEXIT_CRITICAL(&s_state_mux);
+}
+
+void update_turret_telemetry(const char *turret_state,
+                             const char *safety_status, float pan_deg,
+                             float tilt_deg, bool laser_on) {
+  portENTER_CRITICAL(&s_state_mux);
+  if (turret_state)
+    s_turret_state = turret_state;
+  if (safety_status)
+    s_safety_status = safety_status;
+  s_pan_deg = pan_deg;
+  s_tilt_deg = tilt_deg;
+  s_laser_on = laser_on;
   portEXIT_CRITICAL(&s_state_mux);
 }

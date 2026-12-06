@@ -6,6 +6,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sensor_gateway.hpp"
+#include "turret_control.hpp"
 #include <cstdio>
 #include <cstring>
 
@@ -74,6 +75,7 @@ static void detect_task(void *arg) {
            (int)boot_res.size(), UART_BAUD);
   log_heap("after self-test");
 
+  turret_init();
   init_uart_fast();
 
   // 2. Main loop: wait for header [0xAA, 0x55] + 100,352 bytes RGB565 frame
@@ -93,19 +95,38 @@ static void detect_task(void *arg) {
         }
         if (received == FRAME_BYTES) {
           auto &results = detect->run(img);
-          if (results.empty()) {
-            update_ai_detection(false, 0.0f);
+          bool bird_found = !results.empty();
+          float max_score = 0.0f;
+          for (const auto &res : results) {
+            if (res.score > max_score) {
+              max_score = res.score;
+            }
+          }
+          update_ai_detection(bird_found, max_score * 100.0f);
+
+          float dist_cm = get_latest_distance_cm();
+          bool should_work = get_gateway_should_work();
+          float bus_v = 0.0f, curr_ma = 0.0f;
+          get_servo_power_status(&bus_v, &curr_ma, nullptr);
+
+          TurretState turret =
+              turret_update(results, dist_cm, should_work, curr_ma, bus_v);
+
+          update_turret_telemetry(turret.state_name, turret.safety_status,
+                                  turret.pan_deg, turret.tilt_deg,
+                                  turret.laser_on);
+
+          printf("RES:TURRET,%.1f,%.1f,%d,%.1f,%.2f,%.1f,%s\n", turret.pan_deg,
+                 turret.tilt_deg, turret.laser_on ? 1 : 0,
+                 turret.used_distance_cm, bus_v, curr_ma, turret.state_name);
+
+          if (!bird_found) {
             printf("RES:NONE\n");
           } else {
-            float max_score = 0.0f;
             for (const auto &res : results) {
-              if (res.score > max_score) {
-                max_score = res.score;
-              }
               printf("RES:PIGEON,%.2f,%d,%d,%d,%d\n", res.score, res.box[0],
                      res.box[1], res.box[2], res.box[3]);
             }
-            update_ai_detection(true, max_score * 100.0f);
           }
           fflush(stdout);
         }

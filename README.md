@@ -2,9 +2,9 @@
 
 ระบบตรวจจับนกพิราบและขับไล่นกอัตโนมัติ โดยแบ่งการทำงานแบบ Edge Offloading:
 - **PC Host (กล้อง & เซิร์ฟเวอร์):** ดึงภาพจาก Webcam, ย่อขนาดภาพเป็น 224x224 (RGB565) และส่งผ่าน Serial UART ไปยังบอร์ด ESP32-S3 พร้อมแสดงผลผ่าน Web Dashboard หรือหน้าต่าง GUI
-- **ESP32-S3 / Node 2 (Dual-Core Edge AI + Sensor Gateway):**
-  - **Core 1:** ประมวลผลโมเดล Deep Learning (`ESPDetDetect`) แล้วส่งพิกัด Bounding Box และคะแนนความมั่นใจกลับมาที่ PC พร้อมอัปเดตผลให้ Core 0
-  - **Core 0:** อ่านค่าระยะทางจากเซ็นเซอร์ **VL53L0X** (`SDA=20`, `SCL=21`), รับค่าสภาพแวดล้อมจาก **Node 1** ผ่าน **ESP-NOW**, ประเมิน **Fail-Fast Pipeline** 6 ขั้นตอน (พิมพ์ `STATUS:{"should_work":...,"reason":"..."}` ออก Serial ทุก 2 วินาที) และส่งสถานะขึ้น **Firebase Realtime Database** (`/live_status/Node2`)
+- **ESP32-S3 / Node 2 (Dual-Core Edge AI + Sensor Gateway + Turret Control):**
+  - **Core 1:** ประมวลผลโมเดล Deep Learning (`ESPDetDetect`), คำนวณพิกัด 3D Parallax ชดเชยตำแหน่งเว็บแคม–Servo, ควบคุม **Servo 2 แกน (Pan/Tilt)** และ **Laser** แบบ Closed-loop (`STANDBY -> SWEEPING 5s -> RECHECK -> SAFETY_BLOCK`) พร้อมส่งพิกัดและ Telemetry กลับ PC
+  - **Core 0:** อ่านค่าระยะทางจาก **VL53L0X** (`SDA=4`, `SCL=5`), อ่านแรงดัน/กระแสไฟเลี้ยง Servo จาก **INA219** (`SDA=8`, `SCL=9`), รับค่าสภาพแวดล้อมจาก **Node 1** ผ่าน **ESP-NOW**, ประเมิน **Fail-Fast Pipeline** และอัปเดตสถานะรวมค่า INA219 ขึ้น **Firebase Realtime Database** (`/live_status/Node_02`)
 - **ESP32 / Node 1 (Environment Sensor Node):**
   - อ่านค่า **PIR** (`GPIO 27`), **LDR** (`GPIO 32`), และ **DHT11** (`GPIO 18`) แล้วส่งข้อมูลไปยัง Node 2 ผ่าน **ESP-NOW** และขึ้น Firebase (`/live_status/Node_01`) ทุกๆ 2 วินาที
 
@@ -70,8 +70,15 @@ pip install -r requirements.txt
 1. **ตั้งค่า Wi-Fi และ Firebase (สำหรับ Node 2 / Core 0):**
    - คัดลอกไฟล์ [examples/pigeon_detect/main/gateway/secrets.h.example](file:///C:/Build/cedt/embeded_project/BirddetectionML/examples/pigeon_detect/main/gateway/secrets.h.example) เป็น `examples/pigeon_detect/main/gateway/secrets.h`
    - กรอก `WIFI_SSID`, `WIFI_PASSWORD` และ `FIREBASE_DATABASE_URL` ให้เรียบร้อย *(ต้องใช้ Wi-Fi SSID เดียวกันกับ Node 1 เพื่อให้ ESP-NOW อยู่บน Channel เดียวกัน)*
-2. **ต่อเซ็นเซอร์ VL53L0X บน Node 2:**
-   - `SDA` -> `GPIO 20`, `SCL` -> `GPIO 21`
+2. **ต่อวงจรฮาร์ดแวร์บน Node 2 (ESP32-S3):**
+   | อุปกรณ์ | Interface | ขา GPIO | หมายเหตุ |
+   | :--- | :--- | :--- | :--- |
+   | **VL53L0X** | `I2C_NUM_0` (`0x29`) | `SDA = 4`, `SCL = 5` | วัดระยะทางปลอดภัย (`>= 30 cm`) และชดเชย Parallax |
+   | **INA219** | `I2C_NUM_1` (`0x40`) | `SDA = 8`, `SCL = 9` | วัดแรงดัน (`V`), กระแส (`mA`), กำลังไฟ (`mW`) ของราง 5V Servo |
+   | **Servo Pan** | `LEDC PWM` (50Hz, 14-bit) | `GPIO 10` | หมุนซ้าย-ขวา (`15°–165°`, Home `90°`) |
+   | **Servo Tilt** | `LEDC PWM` (50Hz, 14-bit) | `GPIO 11` | ก้ม-เงย (`0°–90°` กดลงพื้นปลอดภัย, Home `0°`) |
+   | **Laser (KY-008)** | `GPIO Output` | `GPIO 14` | เปิดเฉพาะตอนพบนก + ผ่าน Safety Interlock |
+   - **หมายเหตุ:** แยกแหล่งจ่ายไฟ `5V` (อย่างน้อย 2A) สำหรับ Servo ผ่าน INA219 และต่อ **GND ร่วมกับ ESP32-S3** และเสียบสาย USB-C ที่ช่อง **`UART`** ของบอร์ดสำหรับรับภาพจาก PC Host
 3. **Build, Flash และดู MAC Address ของ Node 2 (ผ่าน ESP-IDF Terminal):**
    ```powershell
    cd examples/pigeon_detect
@@ -115,6 +122,40 @@ pip install -r requirements.txt
 เมื่อผ่านครบทั้ง 6 ข้อ ระบบจะส่งออกทาง Serial Monitor เป็น:
 ```text
 STATUS:{"should_work":true,"reason":"READY_TO_ACTIVATE"}
+```
+
+### Closed-Loop Deterrence & Safety Interlock (Core 1)
+- **`STANDBY`:** ปิด Laser และ Detach PWM (`duty = 0`) เพื่อลดความร้อนและกินไฟของ Servo
+- **`SWEEPING` (~5 วินาที):** เมื่อพบนกและผ่าน Safety Check (ระยะ `>= 30 cm`, ไฟ INA219 `>= 4.2V` และ `<= 1800 mA`, มุม Tilt ในช่วง `0°–90°`) จะเปิด Laser และกวาด Servo รอบเป้า (`±8°`) เป็นเวลา 5 วินาที
+- **`RECHECK`:** ปิด Laser เพื่อตรวจซ้ำด้วย ML หากนกยังอยู่จะวนไล่ซ้ำ หากไม่อยู่แล้วจะกลับท่า Home (`Pan=90°, Tilt=0°`) และ Detach Servo
+- **`SAFETY_BLOCK`:** หากไม่ผ่านเงื่อนไขความปลอดภัยหรือไฟเลี้ยงผิดปกติ จะตัด Laser และ Detach Servo ทันที
+
+### ข้อมูลที่ส่งขึ้น Firebase RTDB (`/live_status/Node_02`)
+Core 0 จะส่งสถานะล่าสุดพร้อมค่า **INA219** ขึ้น Firebase ทุก 2 วินาที:
+```json
+{
+  "uptime_sec": 120,
+  "sensors": {
+    "distance_cm": 120.5,
+    "ina219": {
+      "bus_voltage_v": 5.02,
+      "current_ma": 145.3,
+      "power_mw": 729.4
+    }
+  },
+  "decision": {
+    "should_work": false,
+    "is_safe": true,
+    "safety_status": "SAFE",
+    "reason": "NO_BIRD"
+  },
+  "turret": {
+    "state": "STANDBY",
+    "pan_deg": 90.0,
+    "tilt_deg": 0.0,
+    "laser_on": false
+  }
+}
 ```
 
 ---

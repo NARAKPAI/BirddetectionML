@@ -61,6 +61,15 @@ class StreamState:
         self.esp_port: Optional[str] = None
         self.esp_fps = 0.0
         self.latest_boxes: list[tuple[float, int, int, int, int]] = []
+        self.turret_info: tuple[float, float, bool, float, float, float, str] = (
+            90.0,
+            0.0,
+            False,
+            -1.0,
+            0.0,
+            0.0,
+            "STANDBY",
+        )
         self.last_inference_at: Optional[float] = None
         self.last_error: Optional[str] = None
 
@@ -147,6 +156,29 @@ class StreamState:
                             if line == "RES:NONE":
                                 got_response = True
                                 break
+                            elif line.startswith("RES:TURRET,"):
+                                tparts = line.split(",")
+                                if len(tparts) >= 7:
+                                    try:
+                                        t_pan = float(tparts[1])
+                                        t_tilt = float(tparts[2])
+                                        t_laser = tparts[3] == "1"
+                                        t_dist = float(tparts[4])
+                                        t_volt = float(tparts[5])
+                                        t_curr = float(tparts[6])
+                                        t_state = tparts[7] if len(tparts) >= 8 else "STANDBY"
+                                        with self.lock:
+                                            self.turret_info = (
+                                                t_pan,
+                                                t_tilt,
+                                                t_laser,
+                                                t_dist,
+                                                t_volt,
+                                                t_curr,
+                                                t_state,
+                                            )
+                                    except ValueError:
+                                        pass
                             elif line.startswith("RES:PIGEON"):
                                 parts = line.split(",")
                                 if len(parts) == 6:
@@ -233,6 +265,7 @@ class StreamState:
                     with self.lock:
                         need_frame = self.esp_connected and (self.latest_payload is None)
                         boxes_copy = list(self.latest_boxes)
+                        turret_copy = self.turret_info
                         current_esp_fps = self.esp_fps
                         esp_ok = self.esp_connected
 
@@ -282,6 +315,22 @@ class StreamState:
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.7,
                         status_color,
+                        2,
+                    )
+
+                    t_pan, t_tilt, t_laser, t_dist, t_volt, t_curr, t_state = turret_copy
+                    turret_text = (
+                        f"[{t_state}] P:{t_pan:.1f} T:{t_tilt:.1f} | "
+                        f"Laser:{'ON' if t_laser else 'OFF'} | "
+                        f"Dist:{t_dist:.0f}cm | {t_volt:.2f}V {t_curr:.0f}mA"
+                    )
+                    cv2.putText(
+                        frame,
+                        turret_text,
+                        (10, 56),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 200, 255) if t_laser else (200, 200, 200),
                         2,
                     )
 

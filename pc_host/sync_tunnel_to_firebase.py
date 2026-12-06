@@ -39,7 +39,7 @@ def sync_url_to_firebase(url: str):
 
 def main():
     port = sys.argv[1] if len(sys.argv) > 1 else str(DEFAULT_PORT)
-    cmd = ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"]
+    cmd = ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}"]
 
     print(f"=======================================================")
     print(f" Starting Cloudflare Tunnel & Firebase RTDB Auto-Sync  ")
