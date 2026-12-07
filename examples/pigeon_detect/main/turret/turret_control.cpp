@@ -40,16 +40,18 @@ constexpr float CAM_VFOV_DEG = 45.0f;
 
 // Offset from Webcam lens center (0,0,0) to Servo pivot (cm):
 // +X = right, +Y = up, +Z = forward
-constexpr float OFFSET_X_CM = 0.0f;
-constexpr float OFFSET_Y_CM = 0.0f;
-constexpr float OFFSET_Z_CM = 0.0f;
+constexpr float OFFSET_X_CM = 45.0f;
+constexpr float OFFSET_Y_CM = -15.0f;
+constexpr float OFFSET_Z_CM = 20.0f;
 
 // Direction multipliers (+1.0f or -1.0f if an axis moves opposite)
-constexpr float PAN_DIR = 1.0f;
-constexpr float TILT_DIR = 1.0f;
+constexpr float PAN_DIR =  1.3f;
+constexpr float TILT_DIR = 1.2f;
 
 constexpr float PAN_CENTER_DEG = 90.0f;
 constexpr float TILT_CENTER_DEG = 0.0f;
+constexpr float PAN_HOME_DEG = 40.0f;
+constexpr float TILT_HOME_DEG = 15.0f;
 constexpr float MIN_PAN_DEG = 15.0f;
 constexpr float MAX_PAN_DEG = 165.0f;
 constexpr float MIN_TILT_DEG = 0.0f;
@@ -61,8 +63,8 @@ constexpr float FALLBACK_DISTANCE_CM = 150.0f;
 constexpr float EMA_ALPHA = 0.35f;
 constexpr int64_t SWEEP_DURATION_US = 5000LL * 1000LL; // 5.0 seconds
 constexpr int64_t RECHECK_HOLD_US = 800LL * 1000LL;    // 0.8 seconds
-constexpr float SWEEP_AMPLITUDE_DEG = 8.0f;
-constexpr float SWEEP_FREQ_HZ = 0.5f;
+constexpr float SWEEP_AMPLITUDE_DEG = 6.0f;
+constexpr float SWEEP_FREQ_HZ = 1.0f;
 
 constexpr float MAX_SAFE_CURRENT_MA = 1800.0f;
 constexpr float MIN_SAFE_VOLTAGE_V = 4.2f;
@@ -77,8 +79,8 @@ enum class TurretMode {
 };
 
 TurretMode s_mode = TurretMode::STANDBY;
-float s_pan_deg = PAN_CENTER_DEG;
-float s_tilt_deg = TILT_CENTER_DEG;
+float s_pan_deg = PAN_HOME_DEG;
+float s_tilt_deg = TILT_HOME_DEG;
 bool s_laser_on = false;
 bool s_servos_attached = false;
 int64_t s_phase_start_us = 0;
@@ -162,6 +164,22 @@ void compute_parallax_angles(const dl::detect::result_t &box, float used_dist,
   *out_tilt = std::clamp(tilt, MIN_TILT_DEG, MAX_TILT_DEG);
 }
 
+void start_sweep(const dl::detect::result_t &box, float used_dist,
+                 int64_t now_us) {
+  compute_parallax_angles(box, used_dist, &s_pan_deg, &s_tilt_deg);
+  s_mode = TurretMode::AIM_AND_SWEEP;
+  s_phase_start_us = now_us;
+  set_servo_angle(PAN_CHANNEL, s_pan_deg);
+  set_servo_angle(TILT_CHANNEL, s_tilt_deg);
+  set_laser(true);
+}
+
+void enter_safety_block(void) {
+  s_mode = TurretMode::SAFETY_BLOCK;
+  set_laser(false);
+  detach_servos();
+}
+
 } // namespace
 
 void turret_init(void) {
@@ -201,9 +219,9 @@ void turret_init(void) {
   tilt_conf.channel = TILT_CHANNEL;
   ESP_ERROR_CHECK(ledc_channel_config(&tilt_conf));
 
-  // 4. Move to Home (Pan=90, Tilt=0) sequentially, then detach PWM in STANDBY
-  s_pan_deg = PAN_CENTER_DEG;
-  s_tilt_deg = TILT_CENTER_DEG;
+  // 4. Move to Home (Pan=76, Tilt=0) sequentially, then detach PWM in STANDBY
+  s_pan_deg = PAN_HOME_DEG;
+  s_tilt_deg = TILT_HOME_DEG;
   set_servo_angle(PAN_CHANNEL, s_pan_deg);
   vTaskDelay(pdMS_TO_TICKS(AXIS_BOOT_DELAY_MS));
   set_servo_angle(TILT_CHANNEL, s_tilt_deg);
@@ -245,29 +263,16 @@ TurretState turret_update(const std::list<dl::detect::result_t> &results,
     detach_servos();
     if (best != nullptr) {
       if (safety_ok) {
-        float target_pan = PAN_CENTER_DEG;
-        float target_tilt = TILT_CENTER_DEG;
-        compute_parallax_angles(*best, used_dist, &target_pan, &target_tilt);
-        s_pan_deg = target_pan;
-        s_tilt_deg = target_tilt;
-        s_mode = TurretMode::AIM_AND_SWEEP;
-        s_phase_start_us = now_us;
-        set_servo_angle(PAN_CHANNEL, s_pan_deg);
-        set_servo_angle(TILT_CHANNEL, s_tilt_deg);
-        set_laser(true);
+        start_sweep(*best, used_dist, now_us);
       } else {
-        s_mode = TurretMode::SAFETY_BLOCK;
-        set_laser(false);
-        detach_servos();
+        enter_safety_block();
       }
     }
     break;
 
   case TurretMode::AIM_AND_SWEEP: {
     if (!safety_ok) {
-      s_mode = TurretMode::SAFETY_BLOCK;
-      set_laser(false);
-      detach_servos();
+      enter_safety_block();
       break;
     }
 
@@ -281,7 +286,6 @@ TurretState turret_update(const std::list<dl::detect::result_t> &results,
 
     int64_t elapsed_us = now_us - s_phase_start_us;
     if (elapsed_us >= SWEEP_DURATION_US) {
-      // Sweep done -> Laser OFF & recheck if bird is still present
       set_laser(false);
       s_mode = TurretMode::RECHECK;
       s_phase_start_us = now_us;
@@ -304,24 +308,14 @@ TurretState turret_update(const std::list<dl::detect::result_t> &results,
     if ((now_us - s_phase_start_us) >= RECHECK_HOLD_US) {
       if (best != nullptr) {
         if (safety_ok) {
-          float target_pan = s_pan_deg;
-          float target_tilt = s_tilt_deg;
-          compute_parallax_angles(*best, used_dist, &target_pan, &target_tilt);
-          s_pan_deg = target_pan;
-          s_tilt_deg = target_tilt;
-          s_mode = TurretMode::AIM_AND_SWEEP;
-          s_phase_start_us = now_us;
-          set_servo_angle(PAN_CHANNEL, s_pan_deg);
-          set_servo_angle(TILT_CHANNEL, s_tilt_deg);
-          set_laser(true);
+          start_sweep(*best, used_dist, now_us);
         } else {
-          s_mode = TurretMode::SAFETY_BLOCK;
-          detach_servos();
+          enter_safety_block();
         }
       } else {
         // Bird gone -> return Home & detach in STANDBY
-        s_pan_deg = PAN_CENTER_DEG;
-        s_tilt_deg = TILT_CENTER_DEG;
+        s_pan_deg = PAN_HOME_DEG;
+        s_tilt_deg = TILT_HOME_DEG;
         set_servo_angle(PAN_CHANNEL, s_pan_deg);
         set_servo_angle(TILT_CHANNEL, s_tilt_deg);
         s_mode = TurretMode::STANDBY;

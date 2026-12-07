@@ -35,7 +35,7 @@ constexpr const char *TAG = "sensor_gw";
 constexpr i2c_port_t I2C_PORT = I2C_NUM_0;
 constexpr int SDA_PIN = 4;
 constexpr int SCL_PIN = 5;
-constexpr uint32_t I2C_FREQ_HZ = 400000;
+constexpr uint32_t I2C_FREQ_HZ = 100000;
 constexpr uint8_t VL53L0X_ADDR = 0x29;
 
 // I2C & INA219 configuration (I2C_NUM_1: SDA=8, SCL=9)
@@ -58,9 +58,10 @@ constexpr uint8_t REG_IDENTIFICATION_MODEL_ID = 0xC0;
 
 constexpr uint32_t PUBLISH_INTERVAL_MS = 2000;
 constexpr int64_t NODE_OFFLINE_TIMEOUT_US = 10LL * 1000LL * 1000LL;
-constexpr float MIN_LDR_PERCENT = 0.0f;      // Production: 30.0f
-constexpr float MIN_AI_CONFIDENCE = 20.0f;   // Production: 70.0f
-constexpr float SAFE_DISTANCE_CM = 30.0f;
+constexpr float MIN_LDR_PERCENT = 70.0f;      // Production: 30.0f
+constexpr float MIN_AI_CONFIDENCE = 60.0f;   // Production: 70.0f
+constexpr float SAFE_DISTANCE_CM = 10.0f;  // Production: >= 30.0f
+constexpr float VL53L0X_OFFSET_CM = -6.0f; // Calibration offset (subtract 6 cm)
 constexpr float MAX_TEMP_C = 45.0f;
 
 // Packed struct matching Node 1 (ESP32 Arduino) ESP-NOW payload
@@ -115,6 +116,86 @@ esp_err_t i2c_read_reg(uint8_t reg, uint8_t *out_val) {
 esp_err_t i2c_read_bytes(uint8_t reg, uint8_t *buf, size_t len) {
   return i2c_master_write_read_device(I2C_PORT, VL53L0X_ADDR, &reg, 1, buf, len,
                                       pdMS_TO_TICKS(50));
+}
+
+esp_err_t i2c_write_bytes(uint8_t reg, const uint8_t *buf, size_t len) {
+  uint8_t tmp[16];
+  if (len + 1 > sizeof(tmp)) {
+    return ESP_ERR_INVALID_SIZE;
+  }
+  tmp[0] = reg;
+  std::memcpy(tmp + 1, buf, len);
+  return i2c_master_write_to_device(I2C_PORT, VL53L0X_ADDR, tmp, len + 1,
+                                    pdMS_TO_TICKS(50));
+}
+
+esp_err_t i2c_write_reg16(uint8_t reg, uint16_t val) {
+  uint8_t buf[3] = {reg, static_cast<uint8_t>((val >> 8) & 0xFF),
+                    static_cast<uint8_t>(val & 0xFF)};
+  return i2c_master_write_to_device(I2C_PORT, VL53L0X_ADDR, buf, sizeof(buf),
+                                    pdMS_TO_TICKS(50));
+}
+
+bool vl53l0x_get_spad_info(uint8_t *count, bool *type_is_aperture) {
+  i2c_write_reg(0x80, 0x01);
+  i2c_write_reg(0xFF, 0x01);
+  i2c_write_reg(0x00, 0x00);
+  i2c_write_reg(0xFF, 0x06);
+  uint8_t reg83 = 0;
+  i2c_read_reg(0x83, &reg83);
+  i2c_write_reg(0x83, reg83 | 0x04);
+  i2c_write_reg(0xFF, 0x07);
+  i2c_write_reg(0x81, 0x01);
+  i2c_write_reg(0x80, 0x01);
+  i2c_write_reg(0x94, 0x6B);
+  i2c_write_reg(0x83, 0x00);
+
+  int64_t deadline = esp_timer_get_time() + 500000LL;
+  uint8_t status = 0;
+  while (true) {
+    if (i2c_read_reg(0x83, &status) == ESP_OK && status != 0x00) {
+      break;
+    }
+    if (esp_timer_get_time() > deadline) {
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+
+  i2c_write_reg(0x83, 0x01);
+  uint8_t tmp = 0;
+  i2c_read_reg(0x92, &tmp);
+  *count = tmp & 0x7F;
+  *type_is_aperture = ((tmp >> 7) & 0x01) != 0;
+
+  i2c_write_reg(0x81, 0x00);
+  i2c_write_reg(0xFF, 0x06);
+  i2c_read_reg(0x83, &reg83);
+  i2c_write_reg(0x83, reg83 & ~0x04);
+  i2c_write_reg(0xFF, 0x01);
+  i2c_write_reg(0x00, 0x01);
+  i2c_write_reg(0xFF, 0x00);
+  i2c_write_reg(0x80, 0x00);
+  return true;
+}
+
+bool vl53l0x_perform_single_ref_cal(uint8_t vhv_init_byte) {
+  i2c_write_reg(REG_SYSRANGE_START, 0x01 | vhv_init_byte);
+  int64_t deadline = esp_timer_get_time() + 500000LL;
+  uint8_t intr = 0;
+  while (true) {
+    if (i2c_read_reg(REG_RESULT_INTERRUPT_STATUS, &intr) == ESP_OK &&
+        (intr & 0x07) != 0) {
+      break;
+    }
+    if (esp_timer_get_time() > deadline) {
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+  i2c_write_reg(REG_SYSTEM_INTERRUPT_CLEAR, 0x01);
+  i2c_write_reg(REG_SYSRANGE_START, 0x00);
+  return true;
 }
 
 esp_err_t ina_write_reg16(uint8_t reg, uint16_t val) {
@@ -181,6 +262,115 @@ void read_ina219(float *out_v, float *out_ma, float *out_mw) {
   }
 }
 
+bool vl53l0x_configure() {
+  uint8_t model_id = 0;
+  if (i2c_read_reg(REG_IDENTIFICATION_MODEL_ID, &model_id) != ESP_OK ||
+      model_id != 0xEE) {
+    ESP_LOGW(TAG, "VL53L0X not detected on SDA=%d SCL=%d (id=0x%02X)", SDA_PIN,
+             SCL_PIN, model_id);
+    return false;
+  }
+
+  // 1. DataInit: 2V8 mode + I2C standard mode + stop_variable
+  uint8_t vhv_cfg = 0;
+  if (i2c_read_reg(0x89, &vhv_cfg) == ESP_OK) {
+    i2c_write_reg(0x89, vhv_cfg | 0x01);
+  }
+  i2c_write_reg(0x88, 0x00);
+  i2c_write_reg(0x80, 0x01);
+  i2c_write_reg(0xFF, 0x01);
+  i2c_write_reg(0x00, 0x00);
+  i2c_read_reg(0x91, &s_stop_variable);
+  i2c_write_reg(0x00, 0x01);
+  i2c_write_reg(0xFF, 0x00);
+  i2c_write_reg(0x80, 0x00);
+
+  // Disable SIGNAL_RATE_MSRC (bit 1) and SIGNAL_RATE_PRE_RANGE (bit 4) checks
+  uint8_t msrc_cfg = 0;
+  if (i2c_read_reg(0x60, &msrc_cfg) == ESP_OK) {
+    i2c_write_reg(0x60, msrc_cfg | 0x12);
+  }
+  // Set final range signal rate limit to 0.25 MCPS (0.25 * 128 = 32)
+  i2c_write_reg16(0x44, 32);
+  i2c_write_reg(0x01, 0xFF);
+
+  // 2. StaticInit: SPAD calibration
+  uint8_t spad_count = 0;
+  bool spad_type_is_aperture = false;
+  if (!vl53l0x_get_spad_info(&spad_count, &spad_type_is_aperture)) {
+    ESP_LOGW(TAG, "VL53L0X get_spad_info failed");
+    return false;
+  }
+
+  uint8_t ref_spad_map[6] = {};
+  i2c_read_bytes(0xB0, ref_spad_map, sizeof(ref_spad_map));
+  i2c_write_reg(0xFF, 0x01);
+  i2c_write_reg(0x4F, 0x00);
+  i2c_write_reg(0x4E, 0x2C);
+  i2c_write_reg(0xFF, 0x00);
+  i2c_write_reg(0xB6, 0xB4);
+
+  uint8_t first_spad = spad_type_is_aperture ? 12 : 0;
+  uint8_t spads_enabled = 0;
+  for (uint8_t i = 0; i < 48; ++i) {
+    if (i < first_spad || spads_enabled == spad_count) {
+      ref_spad_map[i / 8] &= ~(1U << (i % 8));
+    } else if ((ref_spad_map[i / 8] >> (i % 8)) & 0x01U) {
+      spads_enabled++;
+    }
+  }
+  i2c_write_bytes(0xB0, ref_spad_map, sizeof(ref_spad_map));
+
+  // 3. Default tuning settings (ST/Pololu VL53L0X sequence)
+  static constexpr uint8_t kTuning[][2] = {
+      {0xFF, 0x01}, {0x00, 0x00}, {0xFF, 0x00}, {0x09, 0x00}, {0x10, 0x00},
+      {0x11, 0x00}, {0x24, 0x01}, {0x25, 0xFF}, {0x75, 0x00}, {0xFF, 0x01},
+      {0x4E, 0x2C}, {0x48, 0x00}, {0x30, 0x20}, {0xFF, 0x00}, {0x30, 0x09},
+      {0x54, 0x00}, {0x31, 0x04}, {0x32, 0x03}, {0x40, 0x83}, {0x46, 0x25},
+      {0x60, 0x00}, {0x27, 0x00}, {0x50, 0x06}, {0x51, 0x00}, {0x52, 0x96},
+      {0x56, 0x08}, {0x57, 0x30}, {0x61, 0x00}, {0x62, 0x00}, {0x64, 0x00},
+      {0x65, 0x00}, {0x66, 0xA0}, {0xFF, 0x01}, {0x22, 0x32}, {0x47, 0x14},
+      {0x49, 0xFF}, {0x4A, 0x00}, {0xFF, 0x00}, {0x7A, 0x0A}, {0x7B, 0x00},
+      {0x78, 0x21}, {0xFF, 0x01}, {0x23, 0x34}, {0x42, 0x00}, {0x44, 0xFF},
+      {0x45, 0x26}, {0x46, 0x05}, {0x40, 0x40}, {0x0E, 0x06}, {0x20, 0x1A},
+      {0x43, 0x40}, {0xFF, 0x00}, {0x34, 0x03}, {0x35, 0x44}, {0xFF, 0x01},
+      {0x31, 0x04}, {0x4B, 0x09}, {0x4C, 0x05}, {0x4D, 0x04}, {0xFF, 0x00},
+      {0x44, 0x00}, {0x45, 0x20}, {0x47, 0x08}, {0x48, 0x28}, {0x67, 0x00},
+      {0x70, 0x04}, {0x71, 0x01}, {0x72, 0xFE}, {0x76, 0x00}, {0x77, 0x00},
+      {0xFF, 0x01}, {0x0D, 0x01}, {0xFF, 0x00}, {0x80, 0x01}, {0x01, 0xF8},
+      {0xFF, 0x01}, {0x8E, 0x01}, {0x00, 0x01}, {0xFF, 0x00}, {0x80, 0x00},
+  };
+  for (const auto &kv : kTuning) {
+    i2c_write_reg(kv[0], kv[1]);
+  }
+
+  // 4. Configure GPIO interrupt: new sample ready, active low
+  i2c_write_reg(0x0A, 0x04);
+  uint8_t hv_mux = 0;
+  if (i2c_read_reg(0x84, &hv_mux) == ESP_OK) {
+    i2c_write_reg(0x84, hv_mux & ~0x10);
+  }
+  i2c_write_reg(REG_SYSTEM_INTERRUPT_CLEAR, 0x01);
+
+  // 5. Reference Calibration (VHV + Phase)
+  i2c_write_reg(0x01, 0x01);
+  if (!vl53l0x_perform_single_ref_cal(0x40)) {
+    ESP_LOGW(TAG, "VL53L0X VHV calibration failed");
+    return false;
+  }
+  i2c_write_reg(0x01, 0x02);
+  if (!vl53l0x_perform_single_ref_cal(0x00)) {
+    ESP_LOGW(TAG, "VL53L0X phase calibration failed");
+    return false;
+  }
+  // Restore sequence config (DSS + PreRange + FinalRange)
+  i2c_write_reg(0x01, 0xE8);
+
+  ESP_LOGI(TAG, "VL53L0X initialized (SDA=%d, SCL=%d, SPAD=%u)", SDA_PIN,
+           SCL_PIN, spad_count);
+  return true;
+}
+
 bool init_i2c_and_vl53l0x() {
   i2c_config_t conf = {};
   conf.mode = I2C_MODE_MASTER;
@@ -196,46 +386,57 @@ bool init_i2c_and_vl53l0x() {
   if (i2c_driver_install(I2C_PORT, conf.mode, 0, 0, 0) != ESP_OK) {
     return false;
   }
-
-  uint8_t model_id = 0;
-  if (i2c_read_reg(REG_IDENTIFICATION_MODEL_ID, &model_id) != ESP_OK ||
-      model_id != 0xEE) {
-    ESP_LOGW(TAG, "VL53L0X not detected on SDA=%d SCL=%d (id=0x%02X)", SDA_PIN,
-             SCL_PIN, model_id);
-    return false;
-  }
-
-  // Standard 2V8 + I2C setup and continuous back-to-back ranging
-  i2c_write_reg(0x88, 0x00);
-  i2c_write_reg(0x80, 0x01);
-  i2c_write_reg(0xFF, 0x01);
-  i2c_write_reg(0x00, 0x00);
-  i2c_read_reg(0x91, &s_stop_variable);
-  i2c_write_reg(0x00, 0x01);
-  i2c_write_reg(0xFF, 0x00);
-  i2c_write_reg(0x80, 0x00);
-
-  // Start continuous ranging
-  i2c_write_reg(0x80, 0x01);
-  i2c_write_reg(0xFF, 0x01);
-  i2c_write_reg(0x00, 0x00);
-  i2c_write_reg(0x91, s_stop_variable);
-  i2c_write_reg(0x00, 0x01);
-  i2c_write_reg(0xFF, 0x00);
-  i2c_write_reg(0x80, 0x00);
-  i2c_write_reg(REG_SYSRANGE_START, 0x02);
-
-  ESP_LOGI(TAG, "VL53L0X initialized (SDA=%d, SCL=%d)", SDA_PIN, SCL_PIN);
-  return true;
+  return vl53l0x_configure();
 }
 
-float read_vl53l0x_cm(float previous_cm) {
-  uint8_t intr = 0;
-  if (i2c_read_reg(REG_RESULT_INTERRUPT_STATUS, &intr) != ESP_OK) {
+// Single-shot ranging (same flow as Adafruit/Pololu) so HTTP delays or
+// transient EMI/glitches cannot permanently stall continuous mode.
+float read_vl53l0x_cm(float previous_cm, bool *out_ok) {
+  if (out_ok) {
+    *out_ok = false;
+  }
+
+  if (i2c_write_reg(0x80, 0x01) != ESP_OK ||
+      i2c_write_reg(0xFF, 0x01) != ESP_OK ||
+      i2c_write_reg(0x00, 0x00) != ESP_OK ||
+      i2c_write_reg(0x91, s_stop_variable) != ESP_OK ||
+      i2c_write_reg(0x00, 0x01) != ESP_OK ||
+      i2c_write_reg(0xFF, 0x00) != ESP_OK ||
+      i2c_write_reg(0x80, 0x00) != ESP_OK ||
+      i2c_write_reg(REG_SYSRANGE_START, 0x01) != ESP_OK) {
     return previous_cm;
   }
-  if ((intr & 0x07) == 0) {
-    return previous_cm;
+
+  // Wait for start bit to clear (up to 60 ms)
+  int64_t deadline = esp_timer_get_time() + 60000LL;
+  uint8_t start_reg = 0x01;
+  while (true) {
+    if (i2c_read_reg(REG_SYSRANGE_START, &start_reg) != ESP_OK) {
+      return previous_cm;
+    }
+    if ((start_reg & 0x01) == 0) {
+      break;
+    }
+    if (esp_timer_get_time() > deadline) {
+      return previous_cm;
+    }
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+
+  // Wait for measurement ready interrupt (up to 120 ms)
+  deadline = esp_timer_get_time() + 120000LL;
+  uint8_t intr = 0;
+  while (true) {
+    if (i2c_read_reg(REG_RESULT_INTERRUPT_STATUS, &intr) != ESP_OK) {
+      return previous_cm;
+    }
+    if ((intr & 0x07) != 0) {
+      break;
+    }
+    if (esp_timer_get_time() > deadline) {
+      return previous_cm;
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
   }
 
   uint8_t data[12] = {};
@@ -244,13 +445,18 @@ float read_vl53l0x_cm(float previous_cm) {
   }
   i2c_write_reg(REG_SYSTEM_INTERRUPT_CLEAR, 0x01);
 
+  if (out_ok) {
+    *out_ok = true;
+  }
+
   uint8_t range_status = (data[0] & 0x78) >> 3;
   uint16_t range_mm = static_cast<uint16_t>((data[10] << 8) | data[11]);
 
   if (range_status == 4 || range_mm == 0 || range_mm > 2000) {
     return -1.0f;
   }
-  return static_cast<float>(range_mm) / 10.0f;
+  float cm = (static_cast<float>(range_mm) / 10.0f) + VL53L0X_OFFSET_CM;
+  return (cm > 0.0f) ? cm : 0.0f;
 }
 
 void wifi_event_handler(void *arg, esp_event_base_t event_base,
@@ -482,10 +688,19 @@ void sensor_gateway_task(void *arg) {
   float curr_ma = 0.0f;
   float pwr_mw = 0.0f;
   int64_t last_publish_us = 0;
+  int vl_fail_streak = 0;
 
   while (true) {
     if (sensor_ok) {
-      last_distance_cm = read_vl53l0x_cm(last_distance_cm);
+      bool read_ok = false;
+      last_distance_cm = read_vl53l0x_cm(last_distance_cm, &read_ok);
+      if (read_ok) {
+        vl_fail_streak = 0;
+      } else if (++vl_fail_streak >= 3) {
+        // Auto-recover VL53L0X if I2C glitched or brownout reset the chip
+        vl_fail_streak = 0;
+        vl53l0x_configure();
+      }
     }
     if (ina_ok) {
       read_ina219(&bus_v, &curr_ma, &pwr_mw);
